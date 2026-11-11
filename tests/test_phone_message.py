@@ -21,6 +21,7 @@ from custom_components.llm_agent.tools import Preview
 
 from .conftest import entry_options
 from .test_agent import ScriptedProvider, reply_text, reply_tool
+from .test_init import _setup
 
 OLLAMA = {
     "id": "desk",
@@ -207,3 +208,71 @@ async def test_the_phone_gets_the_sentence_a_title_and_a_link_to_the_chat(
         run.answer("c1", False, "test over")
         await task
     agent.phone.close()
+
+
+async def test_a_tap_opens_the_ask_chat_and_an_admin_chooses_there(
+    hass: HomeAssistant, hass_ws_client, hass_read_only_user
+) -> None:
+    """The request came from another admin's llm_agent.ask; the phone's admin taps the
+    notification, finds the chat in the panel and approves it there. A household member
+    can neither see nor answer it."""
+    _dutch(hass)
+    notified = async_mock_service(hass, "notify", "mobile_app_iphone")
+    turned_on = async_mock_service(hass, "light", "turn_on")
+    entry = await _setup(
+        hass,
+        approval_phone="notify.mobile_app_iphone",
+        approval_mode="ask_all",
+        household_chat=True,
+    )
+    agent = entry.runtime_data
+    other = await hass.auth.async_create_user("Gebruiker", group_ids=["system-admin"])
+    conv = await agent.store.create("p1", "gpt-5.4-mini", "", other.id)
+    conv["source"] = "action"
+    agent.store.save(conv)
+    run = ChatRun(agent, conv, other.id, unattended=True)
+    agent.runs[conv["id"]] = run
+    provider = ScriptedProvider([reply_tool("c1", "call_service", LIGHT_ON), reply_text("Aan.")])
+    with patch("custom_components.llm_agent.agent.make_provider", return_value=provider):
+        task = hass.async_create_task(run.run("Zet de lichtstrip aan."))
+        for _ in range(100):
+            if notified:
+                break
+            await asyncio.sleep(0.01)
+        assert notified, "the approval was not sent to the phone"
+        sent = notified[0].data
+        assert sent["data"]["url"] == f"/llm-agent?chat={conv['id']}"
+        assert sent["message"].splitlines()[-1].startswith("Houd ingedrukt om te kiezen, of tik")
+        assert [a["title"] for a in sent["data"]["actions"]] == ["Goedkeuren", "Weigeren"]
+
+        member = await hass_ws_client(hass, access_token=await _token(hass, hass_read_only_user))
+        await member.send_json_auto_id(
+            {
+                "type": "llm_agent/approve",
+                "conversation_id": conv["id"],
+                "call_id": "c1",
+                "approved": True,
+            }
+        )
+        assert not (await member.receive_json())["success"]
+
+        admin = await hass_ws_client(hass)
+        await admin.send_json_auto_id({"type": "llm_agent/conversations/list"})
+        assert conv["id"] in {c["id"] for c in (await admin.receive_json())["result"]}
+        await admin.send_json_auto_id(
+            {
+                "type": "llm_agent/approve",
+                "conversation_id": conv["id"],
+                "call_id": "c1",
+                "approved": True,
+            }
+        )
+        assert (await admin.receive_json())["success"]
+        await task
+    assert len(turned_on) == 1
+    assert notified[-1].data["message"] == "clear_notification"  # gone from the phone too
+
+
+async def _token(hass: HomeAssistant, user) -> str:
+    refresh = await hass.auth.async_create_refresh_token(user, "https://example.com/")
+    return hass.auth.async_create_access_token(refresh)

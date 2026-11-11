@@ -540,7 +540,9 @@ def ws_approve(
     viewer = _viewer(hass, connection)
     if run is not None and (viewer is None or not viewer.sees(run.conv)):
         run = None
-    if run is not None and msg["call_id"] in run.phone_only:
+    if run is not None and (
+        msg["call_id"] in run.phone_only or (run.unattended and not viewer.is_admin)
+    ):
         connection.send_error(msg["id"], "phone_only", "An admin approves this on their phone")
         return
     if run is None or not run.answer(msg["call_id"], msg["approved"], msg["note"][:500]):

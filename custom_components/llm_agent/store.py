@@ -26,7 +26,9 @@ SPEND_DAYS = 31  # daily spend totals kept for the cap and the settings page
 @dataclass(frozen=True, slots=True)
 class Viewer:
     """Who is looking. Everyone sees their own chats. Admins also see chats without an
-    owner: those from before 0.4 and those started by automations."""
+    owner (those from before 0.4 and those started by automations) and every chat the
+    llm_agent.ask action started: its approvals go to the admins' phone, and a tap there
+    opens the chat."""
 
     user_id: str
     is_admin: bool
@@ -35,7 +37,9 @@ class Viewer:
         if conv is None:
             return False
         owner = conv.get("user_id")
-        return owner == self.user_id if owner else self.is_admin
+        if not owner:
+            return self.is_admin
+        return owner == self.user_id or (self.is_admin and conv.get("source") == "action")
 
 
 class ConversationStore:

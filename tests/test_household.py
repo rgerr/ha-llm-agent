@@ -296,6 +296,10 @@ def test_viewers_see_their_own_chats_and_admins_the_unowned_ones() -> None:
     admin, member = Viewer("a", True), Viewer("b", False)
     assert admin.sees(mine) and not admin.sees(theirs) and admin.sees(old)
     assert member.sees(theirs) and not member.sees(mine) and not member.sees(old)
+    # a chat llm_agent.ask started: its approvals go to the admins' phone
+    asked = {"user_id": "c", "source": "action"}
+    assert admin.sees(asked) and not member.sees(asked)
+    assert member.sees({"user_id": "b", "source": "action"})
 
 
 # Phone approvals
@@ -320,7 +324,7 @@ async def _phone_run(hass: HomeAssistant, press_as) -> tuple[dict[str, Any], lis
         assert notified, "the approval was not sent to the phone"
         actions = notified[0].data["data"]["actions"]
         assert actions[0]["action"].startswith(APPROVE) and actions[1]["action"].startswith(DENY)
-        assert run.phone_only == {"c1"}
+        assert run.phone_only == set()  # an admin may also answer it in the panel
         await press_as(actions[0]["action"])
         if not task.done():
             run.answer("c1", False, "test over")

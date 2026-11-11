@@ -853,9 +853,14 @@ class ChatRun:
                     )
                 else:
                     risk = replace(risk, reason=f"{risk.reason}; reviewer: {verdict.reason}")
-        phone_only = self.unattended or admin_only
+        # To the phone at once: nobody may be watching (llm_agent.ask), or only an admin
+        # may answer (a household member's request).
+        phone_first = self.unattended or admin_only
+        # The panel can't answer a member's request for an admin. An llm_agent.ask request
+        # it can: a tap on the phone opens that chat, and the admin chooses there.
+        phone_only = admin_only
         has_phone = self._has_phone()
-        if decision == "auto" and ask and phone_only and not has_phone:
+        if decision == "auto" and ask and phone_first and not has_phone:
             why = "unattended" if self.unattended else "needs an admin"
             await self._audit(call, risk, "denied", False, why, verdict)
             if self.unattended:
@@ -899,7 +904,7 @@ class ChatRun:
             )
             phone_task = None
             if has_phone:
-                delay = 0 if phone_only or not self.listeners else PHONE_DELAY
+                delay = 0 if phone_first or not self.listeners else PHONE_DELAY
                 phone_task = self.hass.async_create_background_task(
                     self._to_phone(call, risk, preview, delay), f"llm_agent_phone_{call.id}"
                 )
