@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant import data_entry_flow
+from homeassistant.config_entries import SOURCE_IGNORE, ConfigEntryState
 from homeassistant.helpers import config_validation as cv
 import probatio
 
@@ -44,11 +45,42 @@ def _flow_json(result: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _entry_json(entry: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "entry_id": entry.entry_id,
+        "domain": entry.domain,
+        "title": entry.title,
+        "state": str(entry.state.value),
+        "disabled": entry.disabled_by is not None,
+    }
+    # only when true or set, so the list stays short
+    if entry.source == SOURCE_IGNORE:
+        out["ignored"] = True
+    if entry.reason:
+        out["reason"] = str(entry.reason)[:200]
+    return out
+
+
+def _problem(entry: Any) -> bool:
+    """Needs attention: not loaded, yet not switched off or ignored on purpose."""
+    return (
+        entry.state is not ConfigEntryState.LOADED
+        and entry.disabled_by is None
+        and entry.source != SOURCE_IGNORE
+    )
+
+
 class IntegrationsTool(Tool):
     def __init__(self) -> None:
         super().__init__(
             "integrations",
-            "Manage integrations. list: config entries (optionally for a domain). "
+            "Manage integrations. list: config entries (optionally for a domain) with their "
+            "state (loaded, setup_retry, setup_error, migration_error, not_loaded, "
+            "failed_unload), whether they are disabled or ignored, and the error reason if "
+            "any. This is where integration status and errors are; the log alone doesn't "
+            "show them. problems=true lists only the entries that need attention (not "
+            "loaded, not disabled, not ignored) with counts of the rest: use it for 'which "
+            "integrations have problems'. "
             "start_flow: begin adding an integration (domain), returns the form to fill. "
             "continue_flow: submit user_input for flow_id. abort_flow. reload/remove: by entry_id. "
             "Discovered devices show up as flows in list (in_progress).",
@@ -56,6 +88,10 @@ class IntegrationsTool(Tool):
                 {
                     "action": {"type": "string", "enum": ACTIONS},
                     "domain": {"type": "string"},
+                    "problems": {
+                        "type": "boolean",
+                        "description": "list: only entries that need attention",
+                    },
                     "flow_id": {"type": "string"},
                     "entry_id": {"type": "string"},
                     "user_input": {"type": "object"},
@@ -81,16 +117,17 @@ class IntegrationsTool(Tool):
         try:
             if action == "list":
                 domain = args.get("domain")
-                items = [
-                    {
-                        "entry_id": e.entry_id,
-                        "domain": e.domain,
-                        "title": e.title,
-                        "state": str(e.state.value),
-                        "disabled": e.disabled_by is not None,
+                found = entries.async_entries(domain)
+                if args.get("problems"):
+                    shown = [e for e in found if _problem(e)]
+                    counts = {
+                        "problems": len(shown),
+                        "loaded": sum(e.state is ConfigEntryState.LOADED for e in found),
+                        "disabled": sum(e.disabled_by is not None for e in found),
+                        "ignored": sum(e.source == SOURCE_IGNORE for e in found),
                     }
-                    for e in entries.async_entries(domain)
-                ]
+                    return ToolOutput({"entries": [_entry_json(e) for e in shown], **counts})
+                items = [_entry_json(e) for e in found]
                 flows = [
                     {
                         "flow_id": f["flow_id"],

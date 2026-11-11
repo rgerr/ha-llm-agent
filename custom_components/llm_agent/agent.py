@@ -60,9 +60,11 @@ from .const import (
     MODE_AUTOPILOT,
     MODE_READ_ONLY,
     MODE_REVIEWER,
+    PANEL_URL,
     setting,
 )
 from .phone import MAX_TEXT as PHONE_MAX_TEXT, PhoneApprovals, phone_service, phone_text
+from .phone_message import approval_message, language as phone_language, requester_line
 from .providers import ProviderConfig, ProviderError, make_provider
 from .providers.base import Done, TextDelta, ToolCall, Usage, scrub
 from .providers.models import (
@@ -113,6 +115,10 @@ How to work:
 - After editing YAML files run system check_config; restart only when needed and say so.
 - When something did not happen as expected, check get_traces for the automation or
   script, then get_logbook and read_log, before changing anything.
+- Integration status (which integrations failed, are retrying or have errors) comes from
+  integrations list (problems=true), not only from the log.
+- Areas are in the registry, not in attributes: in templates use area_id(entity) or
+  area_entities(area), never attributes.area_id; in actions prefer target area_id.
 - If web tools are available, read the docs (web_fetch) when unsure how an integration or
   device works, and cite the page. web_search covers the Home Assistant forum, Home
   Assistant's GitHub issues and Wikipedia by default; use it to find known problems and
@@ -179,10 +185,6 @@ STOP_TEXT = {
     "member_cap": "Stopped: you've reached today's limit for AI chats. It resets "
     "tomorrow, or an admin can raise it.",
 }
-
-
-# Arguments a preview's diff already shows in full.
-DIFF_ARGS = {"config", "content", "old", "new", "notes"}
 
 
 class Agent:
@@ -988,24 +990,29 @@ class ChatRun:
         user = await self.hass.auth.async_get_user(self.user_id) if self.user_id else None
         # A person's request, also when it reached the agent through a script or
         # automation they ran (llm_agent.ask carries their user).
-        asks = "asks_via" if self.unattended and user and user.name else "asks"
-        if user and user.name:
-            who = user.name
-        else:
-            who = phone_text(self.hass, "automation" if self.unattended else "someone")
+        try:
+            pconf = self.agent.provider_config(self.conv.get("provider_id"))
+            model, local = self.conv.get("model") or pconf.default_model, pconf.type == "ollama"
+        except ToolError:
+            model, local = self.conv.get("model"), False
+        requester = requester_line(
+            phone_language(self.hass),
+            model,
+            local,
+            user.name if user and user.name else None,
+            self.unattended,
+        )
         # Approving on the phone means seeing the whole action there, so nothing in it
         # may be cut short: whatever doesn't fit can only be denied on the phone.
-        what = f"{call.name} {summarize_args(call.args, 10_000)}"
-        if preview:
-            # the diff shows the content; every other argument (who can see a dashboard,
-            # its title...) is shown too
-            rest = {k: v for k, v in call.args.items() if not (preview.diff and k in DIFF_ARGS)}
-            what = preview.summary + (f"\n{summarize_args(rest, 10_000)}" if rest else "")
-        text = phone_text(self.hass, asks, who=who, what=what) + (
-            f" ({risk.reason})" if risk.reason else ""
+        text = approval_message(
+            self.hass,
+            tool=call.name,
+            args=call.args,
+            preview=preview,
+            reason=risk.reason,
+            requester=requester,
+            phone_only=call.id in self.phone_only,
         )
-        if preview and preview.diff:
-            text += "\n\n" + preview.diff
         can_approve = len(text) <= PHONE_MAX_TEXT
         if not can_approve:
             note = "\n\n" + phone_text(self.hass, "too_long")
@@ -1018,7 +1025,12 @@ class ChatRun:
             return self.answer(call.id, ok, "" if ok else "denied on the phone")
 
         token = await self.agent.phone.send(
-            self.agent.options, phone_text(self.hass, "title"), text, on_phone, can_approve
+            self.agent.options,
+            phone_text(self.hass, "title"),
+            text,
+            on_phone,
+            can_approve,
+            url=f"/{PANEL_URL}?chat={self.conv['id']}",
         )
         if token is not None:
             if self.pending.get(call.id) is fut and not fut.done():

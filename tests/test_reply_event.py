@@ -110,6 +110,12 @@ async def test_the_phone_asks_in_dutch_and_names_who_ran_the_script(
         run.answer("c1", False, "test over")
         await task
     agent.phone.close()
-    assert data["title"] == "Deze actie goedkeuren?"
+    assert data["title"] == "LLM Agent vraagt goedkeuring"
     assert [a["title"] for a in data["data"]["actions"]] == ["Goedkeuren", "Weigeren"]
-    assert data["message"].startswith(f"{hass_admin_user.name} vraagt via een automatisering: ")
+    lines = data["message"].splitlines()
+    assert lines[0] == "Front van het slot halen?"
+    assert lines[1] == (
+        f"Gevraagd door LLM Agent (model gpt-5.4-mini), gestart door {hass_admin_user.name} "
+        "via llm_agent.ask."
+    )
+    assert lines[2] == "Reden: lock.unlock: bestuurt een slot"

@@ -83,6 +83,62 @@ async def test_integrations_lists_entries_and_filters_domain(hass, local_integra
     }
 
 
+async def test_integrations_lists_only_problems_with_counts_of_the_rest(hass, local_integration):
+    loaded = MockConfigEntry(domain="test", title="Hue", state=ConfigEntryState.LOADED)
+    retry = MockConfigEntry(
+        domain="test",
+        title="Awair Mint",
+        state=ConfigEntryState.SETUP_RETRY,
+        reason="Cannot connect",
+    )
+    broken = MockConfigEntry(domain="test", title="Pump", state=ConfigEntryState.SETUP_ERROR)
+    ignored = MockConfigEntry(domain="test", title="Dongle", source=config_entries.SOURCE_IGNORE)
+    off = MockConfigEntry(domain="test", title="tado", disabled_by=ConfigEntryDisabler.USER)
+    for entry in (loaded, retry, broken, ignored, off):
+        entry.add_to_hass(hass)
+    tool = _tool("integrations")
+    out = await tool.run(_ctx(hass), {"action": "list", "problems": True})
+    assert out.data == {
+        "entries": [
+            {
+                "entry_id": retry.entry_id,
+                "domain": "test",
+                "title": "Awair Mint",
+                "state": "setup_retry",
+                "disabled": False,
+                "reason": "Cannot connect",
+            },
+            {
+                "entry_id": broken.entry_id,
+                "domain": "test",
+                "title": "Pump",
+                "state": "setup_error",
+                "disabled": False,
+            },
+        ],
+        "problems": 2,
+        "loaded": 1,
+        "disabled": 1,
+        "ignored": 1,
+    }
+    # the full list still shows everything, ignored ones marked
+    listed = (await tool.run(_ctx(hass), {"action": "list"})).data["entries"]
+    assert len(listed) == 5
+    assert next(e for e in listed if e["title"] == "Dongle")["ignored"] is True
+    other = await tool.run(_ctx(hass), {"action": "list", "domain": "other", "problems": True})
+    assert other.data["entries"] == [] and other.data["problems"] == 0
+
+
+def test_integration_status_is_pointed_at_the_list_not_the_log():
+    from custom_components.llm_agent.agent import SYSTEM_PROMPT
+
+    tool = _tool("integrations")
+    assert "setup_retry" in tool.description and "problems=true" in tool.description
+    assert tool.parameters["properties"]["problems"]["type"] == "boolean"
+    assert "integrations list (problems=true), not only from the log" in SYSTEM_PROMPT
+    assert "never attributes.area_id" in SYSTEM_PROMPT
+
+
 async def test_integrations_starts_flow_and_lists_progress(hass, local_integration):
     tool = _tool("integrations")
     started = await tool.run(_ctx(hass), {"action": "start_flow", "domain": "test"})

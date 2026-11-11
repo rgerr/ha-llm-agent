@@ -4,7 +4,8 @@ The household picks one notify action (notify.mobile_app_<phone>). An approval g
 that phone when nobody has the chat open, when it has waited a minute in the panel, when
 an automation's request needs it, or when a household member's chat needs an admin. The
 notification has Approve and Deny buttons, in Home Assistant's language. Each one carries a random token that only that
-notification knows, and a press only counts when it comes from an admin's phone.
+notification knows, and a press only counts when it comes from an admin's phone. A tap
+opens the chat with the waiting request (phone_message.py has the words).
 """
 
 from __future__ import annotations
@@ -29,23 +30,15 @@ MAX_TEXT = 900
 # What the phone shows, in Home Assistant's language (English when it has none here).
 TEXTS: dict[str, dict[str, str]] = {
     "en": {
-        "title": "Approve this action?",
+        "title": "LLM Agent asks for approval",
         "approve": "Approve",
         "deny": "Deny",
-        "asks": "{who} asks: {what}",
-        "automation": "An automation",
-        "asks_via": "{who} asks through an automation: {what}",
-        "someone": "Someone",
         "too_long": "This is too long to show in full here, so it can only be denied.",
     },
     "nl": {
-        "title": "Deze actie goedkeuren?",
+        "title": "LLM Agent vraagt goedkeuring",
         "approve": "Goedkeuren",
         "deny": "Weigeren",
-        "asks": "{who} vraagt: {what}",
-        "automation": "Een automatisering",
-        "asks_via": "{who} vraagt via een automatisering: {what}",
-        "someone": "Iemand",
         "too_long": "Dit is te lang om hier helemaal te tonen, dus je kunt het alleen weigeren.",
     },
 }
@@ -90,10 +83,12 @@ class PhoneApprovals:
         text: str,
         answer: Callable[[bool], bool],
         can_approve: bool = True,
+        url: str | None = None,
     ) -> str | None:
         """Send the notification. Returns its token, or None when no phone is set or the
         notify action failed. Without `can_approve` it only offers Deny (for a change too
-        long to show on the phone)."""
+        long to show on the phone). `url` is where a tap leads (the iPhone app reads
+        "url", the Android app "clickAction")."""
         service = phone_service(options)
         if not service or not self.hass.services.has_service("notify", service):
             return None
@@ -107,18 +102,15 @@ class PhoneApprovals:
             actions.insert(
                 0, {"action": APPROVE + token, "title": phone_text(self.hass, "approve")}
             )
+        data: dict[str, Any] = {"tag": f"llm_agent_{token}", "actions": actions}
+        if url:
+            data["url"] = url
+            data["clickAction"] = url
         try:
             await self.hass.services.async_call(
                 "notify",
                 service,
-                {
-                    "title": title[:80],
-                    "message": message,
-                    "data": {
-                        "tag": f"llm_agent_{token}",
-                        "actions": actions,
-                    },
-                },
+                {"title": title[:80], "message": message, "data": data},
                 blocking=True,
             )
         except Exception as err:  # noqa: BLE001 - the panel can still answer

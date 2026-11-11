@@ -39,6 +39,9 @@ Rules:
 - Days of the week belong in a **condition** (`condition: time` with `weekday`), not in a
   trigger. See conditions.
 - Find entity ids with `search_entities` first. Never invent them.
+- Everything in an area: prefer `target: {area_id: kitchen}` in the action. In a template
+  use `area_entities()` or `area_id()`, never `attributes.area_id` (lights have no such
+  attribute). For "indoors", name the areas or leave out the outdoor ones explicitly.
 
 Common mistakes:
 - `platform: time` or `service: light.turn_on`: old syntax. Use `trigger: time` and
