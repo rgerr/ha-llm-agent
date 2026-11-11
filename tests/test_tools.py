@@ -651,3 +651,129 @@ def test_a_folder_named_like_a_corrupt_copy_does_not_hide_secrets() -> None:
     assert FileAccess.is_sensitive("folder.corrupt.1/secrets.yaml")
     assert FileAccess.is_sensitive("sub/secrets.yaml.corrupt.2026")
     assert not FileAccess.is_sensitive("folder.corrupt.1/notes.yaml")
+
+
+async def test_a_path_that_repeats_the_config_folder_name_is_read(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    from custom_components.llm_agent.tools.files import FileAccess
+
+    root = tmp_path / "config"
+    (root / "packages").mkdir(parents=True)
+    (root / "packages" / "pool.yaml").write_text("# pool v2\n")
+    hass.config.config_dir = str(root)
+    read = _tool("read_file")
+    out = await read.run(_ctx(hass), {"path": "config/packages/pool.yaml"})
+    assert "pool v2" in str(out.data)
+    # a real folder called config inside the config folder still wins
+    (root / "config").mkdir()
+    (root / "config" / "packages").mkdir()
+    (root / "config" / "packages" / "pool.yaml").write_text("# inner\n")
+    out = await read.run(_ctx(hass), {"path": "config/packages/pool.yaml"})
+    assert "inner" in str(out.data)
+    # a new file goes where its folder is
+    (root / "config" / "packages" / "pool.yaml").unlink()
+    (root / "config" / "packages").rmdir()
+    (root / "config").rmdir()
+    access = FileAccess(_ctx(hass))
+    assert access.resolve("config/packages/new.yaml")[1] == "packages/new.yaml"
+    assert access.resolve("config/nowhere/new.yaml")[1] == "config/nowhere/new.yaml"
+    # and it never leads outside
+    with pytest.raises(ToolError):
+        await read.run(_ctx(hass), {"path": "config/../../etc/passwd"})
+
+
+async def test_a_new_automation_is_saved_under_the_id_the_approval_showed(
+    hass: HomeAssistant, config_dir: Path
+) -> None:
+    import asyncio
+
+    assert await async_setup_component(hass, "automation", {"automation": []})
+    ctx = _ctx(hass)
+    save = _tool("save_config_item")
+    args = save.check_args(
+        {
+            "kind": "automation",
+            "config": {
+                "alias": "Spots off",
+                "triggers": [{"trigger": "state", "entity_id": "light.a", "to": "on"}],
+                "actions": [{"action": "light.turn_off", "target": {"entity_id": "light.a"}}],
+            },
+        }
+    )
+    preview = await save.preview(ctx, args)
+    await asyncio.sleep(0.01)  # the id used to be the clock at each step
+    out = await save.run(ctx, args)
+    assert preview.summary == f"Create automation {out.data['id']}"
+
+
+def test_all_devices_reads_both_registry_shapes() -> None:
+    from types import SimpleNamespace
+
+    from custom_components.llm_agent.tools.util import all_devices
+
+    a, b = SimpleNamespace(id="a"), SimpleNamespace(id="b")
+    assert all_devices(SimpleNamespace(devices={"a": a, "b": b})) == [a, b]  # before 2026.10
+    assert all_devices(SimpleNamespace(devices=[a, b])) == [a, b]  # a collection of entries
+    assert all_devices(SimpleNamespace(devices={})) == []
+
+
+async def test_device_lookups_raise_no_deprecation_warning(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    from homeassistant.helpers import device_registry as dr
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    entry = MockConfigEntry(domain="test")
+    entry.add_to_hass(hass)
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("test", "x")}, name="Box"
+    )
+    out = await _tool("list_devices").run(_ctx(hass), {})
+    assert "Box" in str(out.data)
+    assert "device_registry.devices" not in caplog.text
+
+
+async def test_an_item_in_a_package_is_found_with_its_file(
+    hass: HomeAssistant, config_dir: Path
+) -> None:
+    (config_dir / "configuration.yaml").write_text(
+        "homeassistant:\n  packages: !include_dir_named packages\n"
+        "automation: !include automations.yaml\n"
+        "script split: !include_dir_merge_named scripts\n"
+    )
+    (config_dir / "automations.yaml").write_text("[]\n")
+    (config_dir / "secrets.yaml").write_text("token: hunter22\n")
+    (config_dir / "packages").mkdir()
+    (config_dir / "packages" / "netatmo.yaml").write_text(
+        "automation:\n  - id: reload\n    alias: Reload\n"
+        "    actions: [{action: notify.x, data: {message: !secret token}}]\n"
+    )
+    # An old copy outside what Home Assistant loads must not be the answer.
+    (config_dir / "package_backups").mkdir()
+    (config_dir / "package_backups" / "netatmo_v0.yaml").write_text(
+        "automation:\n  - id: reload\n    alias: Old\n"
+    )
+    (config_dir / "scripts").mkdir()
+    (config_dir / "scripts" / "misc.yaml").write_text("wake:\n  sequence: []\n")
+    ctx = _ctx(hass)
+    got = await _tool("get_config_item").run(ctx, {"kind": "automation", "id": "reload"})
+    assert got.data["file"] == "packages/netatmo.yaml"
+    assert got.data["config"]["alias"] == "Reload"
+    assert "hunter22" not in json.dumps(got.data, default=str)
+    assert got.data["config"]["actions"][0]["data"]["message"] == "!secret token"
+    got = await _tool("get_config_item").run(ctx, {"kind": "script", "id": "wake"})
+    assert got.data["file"] == "scripts/misc.yaml"
+    with pytest.raises(ToolError, match="not found"):
+        await _tool("get_config_item").run(ctx, {"kind": "automation", "id": "nope"})
+
+
+async def test_yaml_search_stays_in_the_config_directory(hass: HomeAssistant, config_dir: Path):
+    outside = config_dir.parent / "outside.yaml"
+    outside.write_text("- id: x\n  alias: Outside\n")
+    (config_dir / "configuration.yaml").write_text(
+        "automation: !include ../outside.yaml\nautomation b: !include secrets.yaml\n"
+    )
+    (config_dir / "secrets.yaml").write_text("- id: x\n  alias: Secret\n")
+    with pytest.raises(ToolError, match="not found"):
+        await _tool("get_config_item").run(_ctx(hass), {"kind": "automation", "id": "x"})

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+import re
 from typing import Any
 
-from homeassistant.core import Context
+from homeassistant.core import Context, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
@@ -15,9 +16,11 @@ from homeassistant.helpers import (
 from homeassistant.helpers.service import async_get_all_descriptions
 from homeassistant.helpers.template import Template
 import homeassistant.util.dt as dt_util
+import probatio as vol
 
 from ..approval import Risk, classify_service, expand_members
 from . import Tool, ToolContext, ToolError, ToolOutput, list_arg, num_arg, obj, similar_entities
+from .util import all_devices
 
 STATE_ATTR_SKIP = {
     "friendly_name",
@@ -26,6 +29,11 @@ STATE_ATTR_SKIP = {
     "supported_features",
     "attribution",
 }
+
+# A full ISO 8601 moment with its UTC offset, as many integrations store times in
+# attributes (sun.sun next_setting, for one). Dates without a time, and times without an
+# offset, are left alone: those are not moments in UTC.
+_AWARE_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$")
 
 
 def entity_area(hass, entity_id: str) -> str | None:
@@ -76,14 +84,14 @@ def expand_target(hass, target: dict[str, Any] | None, domain: str = "") -> list
         areas |= {a.id for a in ar.async_get(hass).areas.values() if a.floor_id in floors}
     if labels:
         areas |= {a.id for a in ar.async_get(hass).areas.values() if labels & set(a.labels)}
-        devices |= {d.id for d in dev_reg.devices.values() if labels & set(d.labels)}
+        devices |= {d.id for d in all_devices(dev_reg) if labels & set(d.labels)}
     if areas:
-        devices |= {d.id for d in dev_reg.devices.values() if d.area_id in areas}
+        devices |= {d.id for d in all_devices(dev_reg) if d.area_id in areas}
     if devices or areas or labels:
         # child devices (via_device) are acted on too, as HA's own expansion does
         parents = set(devices)
         while parents:
-            children = {d.id for d in dev_reg.devices.values() if d.via_device_id in parents}
+            children = {d.id for d in all_devices(dev_reg) if d.via_device_id in parents}
             parents = children - devices
             devices |= children
         for entry in ent_reg.entities.values():
@@ -109,17 +117,50 @@ def expand_target(hass, target: dict[str, Any] | None, domain: str = "") -> list
     return sorted(ids)
 
 
+def local_time(value: Any, timespec: str = "seconds") -> Any:
+    """A moment in the home's time zone, with its UTC offset (so daylight saving is right).
+
+    Home Assistant keeps times in UTC. Models asked "since when" tend to convert UTC
+    themselves and get the offset wrong, so tools hand them local time instead.
+    Accepts a datetime, an ISO string or a Unix timestamp; anything else comes back as is.
+    """
+    if isinstance(value, datetime):
+        moment: datetime | None = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        moment = dt_util.utc_from_timestamp(value)
+    elif isinstance(value, str):
+        moment = dt_util.parse_datetime(value)
+    else:
+        return value
+    if moment is None:
+        return value
+    if moment.tzinfo is None:
+        return moment.isoformat(timespec=timespec)
+    return dt_util.as_local(moment).isoformat(timespec=timespec)
+
+
 def compact_state(hass, state, attrs: bool = False) -> dict[str, Any]:
+    value: Any = state.state
+    if state.attributes.get("device_class") == "timestamp":
+        value = local_time(value)
     item: dict[str, Any] = {
         "entity_id": state.entity_id,
         "name": state.name,
-        "state": state.state,
+        "state": value,
     }
+    if unit := state.attributes.get("unit_of_measurement"):
+        item["unit"] = unit
     if area := entity_area(hass, state.entity_id):
         item["area"] = area
     if attrs:
-        item["attributes"] = {k: v for k, v in state.attributes.items() if k not in STATE_ATTR_SKIP}
-        item["last_changed"] = state.last_changed.isoformat(timespec="seconds")
+        item["attributes"] = {
+            k: local_time(v)
+            if isinstance(v, datetime) or (isinstance(v, str) and _AWARE_ISO.match(v))
+            else v
+            for k, v in state.attributes.items()
+            if k not in STATE_ATTR_SKIP
+        }
+        item["last_changed"] = local_time(state.last_changed)
     return item
 
 
@@ -127,8 +168,11 @@ class SearchEntities(Tool):
     def __init__(self) -> None:
         super().__init__(
             "search_entities",
-            "Find entities by text, domain and/or area. Returns entity_id, name, state "
-            "and area. Use this before acting on devices whose ids you do not know.",
+            "Find entities by text, domain, device class and/or area. Returns entity_id, "
+            "name, state (with its unit) and area. Use this before acting on devices whose "
+            "ids you do not know. To find every sensor of a kind (all battery levels, all "
+            "temperatures), filter on device_class rather than on text: names vary by "
+            "language and integration.",
             obj(
                 {
                     "query": {
@@ -136,6 +180,10 @@ class SearchEntities(Tool):
                         "description": "Text matched against id and name",
                     },
                     "domain": {"type": "string", "description": "e.g. light, sensor"},
+                    "device_class": {
+                        "type": "string",
+                        "description": "e.g. battery, temperature, door, window",
+                    },
                     "area": {"type": "string", "description": "Area id or name"},
                     "limit": {"type": "integer", "default": 40},
                 }
@@ -147,6 +195,7 @@ class SearchEntities(Tool):
         query = (args.get("query") or "").lower().strip()
         terms = query.split()
         domain = args.get("domain")
+        device_class = (args.get("device_class") or "").lower().strip()
         area = (args.get("area") or "").lower().strip()
         area_ids: set[str] | None = None
         if area:
@@ -155,6 +204,14 @@ class SearchEntities(Tool):
                 for a in ar.async_get(hass).async_list_areas()
                 if a.id == area or a.name.lower() == area or area in a.name.lower()
             }
+        if area_ids == set():
+            # Say so instead of an empty list: a model reads "0 found" as "doesn't exist"
+            # while the device is there, in an area with another name.
+            names = sorted(a.name for a in ar.async_get(hass).async_list_areas())
+            raise ToolError(
+                f"No area is called '{args.get('area')}'. Areas: {', '.join(names) or 'none'}. "
+                "Pick one of these, or search by text without an area."
+            )
         limit = num_arg(args, "limit", 40, 1, 200)
         states = hass.states.async_all(domain) if domain else hass.states.async_all()
         results = []
@@ -164,6 +221,10 @@ class SearchEntities(Tool):
                 hay = f"{state.entity_id} {state.name}".lower()
                 if not all(t in hay for t in terms):
                     continue
+            if device_class and str(state.attributes.get("device_class", "")).lower() != (
+                device_class
+            ):
+                continue
             if area_ids is not None and entity_area(hass, state.entity_id) not in area_ids:
                 continue
             total += 1
@@ -186,7 +247,8 @@ class GetEntities(_NamedReads, Tool):
     def __init__(self) -> None:
         super().__init__(
             "get_entities",
-            "Get full state and attributes for specific entities.",
+            "Get full state and attributes for specific entities. Times are local, with "
+            "their UTC offset.",
             obj(
                 {"entity_ids": {"type": "array", "items": {"type": "string"}}},
                 ["entity_ids"],
@@ -209,7 +271,8 @@ class GetHistory(_NamedReads, Tool):
     def __init__(self) -> None:
         super().__init__(
             "get_history",
-            "State history for entities over the last N hours (downsampled).",
+            "State history for entities over the last N hours (downsampled). Times are "
+            "local, with their UTC offset.",
             obj(
                 {
                     "entity_ids": {"type": "array", "items": {"type": "string"}},
@@ -255,13 +318,7 @@ class GetHistory(_NamedReads, Tool):
             if len(points) > max_points:
                 step = len(points) / max_points
                 points = [points[int(i * step)] for i in range(max_points - 1)] + [points[-1]]
-            out[entity_id] = [
-                [
-                    t.isoformat(timespec="minutes") if hasattr(t, "isoformat") else str(t),
-                    v,
-                ]
-                for t, v in points
-            ]
+            out[entity_id] = [[local_time(t, "minutes"), v] for t, v in points]
         return ToolOutput(out)
 
 
@@ -547,7 +604,10 @@ class CallService(Tool):
         if target is not None and not isinstance(target, dict):
             raise ToolError('\'target\' must be an object such as {"entity_id": "light.kitchen"}')
         _check_entities(hass, domain, service, target)
-        want_response = bool(args.get("return_response"))
+        # An action that only answers (todo.get_items) fails without return_response.
+        want_response = bool(args.get("return_response")) or (
+            hass.services.supports_response(domain, service) is SupportsResponse.ONLY
+        )
         try:
             response = await hass.services.async_call(
                 domain,
@@ -558,7 +618,9 @@ class CallService(Tool):
                 target=target,
                 return_response=want_response,
             )
-        except (HomeAssistantError, ValueError) as err:
+        except (HomeAssistantError, ValueError, vol.Invalid) as err:
+            # vol.Invalid: the call didn't match the action's schema (a missing target,
+            # a wrong field). The model can correct that; it isn't an error in the agent.
             raise ToolError(f"{domain}.{service} failed: {err}") from err
         result: dict[str, Any] = {"ok": True}
         if want_response:
